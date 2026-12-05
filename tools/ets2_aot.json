@@ -1,0 +1,81 @@
+{
+ "_note": "ETS2 AOT module set for visionOS (xros) target.",
+ "original": {
+  "path": "${SKYRIM_ASSET_ROOT}/bin/win_x64/eurotrucks2.exe",
+  "sha256": "dcdaeae185e8cfb782a7679172537f825fdf8655b6a75dc3aecb103be5f2ce3d"
+ },
+ "prepared": {
+  "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/eurotrucks2.exe",
+  "sha256": "dcdaeae185e8cfb782a7679172537f825fdf8655b6a75dc3aecb103be5f2ce3d"
+ },
+ "exe": {
+  "base": "0x308000000",
+  "part_mb": 16,
+  "splits": {
+   "path": "${REPO}/tools/ets2_profiles/ets2_splits.txt",
+   "sha256": "802259a385b279f6489442a2c7988cddf3efda80d870632360a9dd23aa7e9db6"
+  },
+  "roots": {
+   "path": "${REPO}/tools/ets2_profiles/ets2_roots.txt",
+   "sha256": "cb1bec08fed2f48ef566f1cb8505d6f771d148ed04ecda70716e57d11f59589d"
+  }
+ },
+ "dlls": [
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/fmod.dll",
+   "sha256": "8c6c8c53770621cb331cf021c1be602905bc781efe10db6104383eddd325e238",
+   "base": "0x300000000",
+   "splits": {
+    "path": "${REPO}/tools/ets2_profiles/fmod_splits.txt",
+    "sha256": "3b75d3d21ab46e9268ef6d5812d0d486cdc82b5d4ca502b87d1bc45490f74fcd"
+   },
+   "roots": {
+    "path": "${REPO}/tools/ets2_profiles/fmod_roots.txt",
+    "sha256": "72e13656055452caa3d408447240f27dc5dfefe547a08c4e0b1b469be5e96414"
+   }
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/fmodstudio.dll",
+   "sha256": "cd097d41ad90d6c3f9860a7091fffca0307b5bee05715a398e45d89741b69aa3",
+   "base": "0x301000000",
+   "splits": {
+    "path": "${REPO}/tools/ets2_profiles/fmodstudio_splits.txt",
+    "sha256": "55ec54573a4a6c3fe2dcaa5120704a8ff578894096baad823806d7e3fc9339c9"
+   }
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/dstorage.dll",
+   "sha256": "66c5ffc2f525fb1ce33f9fec4eceda122545201a14c5397c42cd91fc956c7c6a",
+   "base": "0x303000000"
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/dstoragecore.dll",
+   "sha256": "07a228f5c0d669ed39297bd001430b77ea66de894e4a4190d8e0e1b78b53e96b",
+   "base": "0x304000000"
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/hidapi.dll",
+   "sha256": "124b236aca5d34605f7f64d08c9926c547ba447f95ddd81029fcec8e3be29f2f",
+   "base": "0x305000000"
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/thrustmaster_bridge_x64.dll",
+   "sha256": "46c1aa916459daf3ccd0b5b3f042308444685dd01190ccb31199d3381d7ae686",
+   "base": "0x306000000"
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/ets2/inputs/tobii_gameintegration_x64.dll",
+   "sha256": "ae5fa4d17c923f7e5faf057f44b0ca6ff5e2ef256b9d797c662620f7c09658fc",
+   "base": "0x307000000",
+   "splits": {
+    "path": "${REPO}/tools/ets2_profiles/tobii_splits.txt",
+    "sha256": "264346f8ce3cfc47b45dc43cbecb004adaacee735c1993a78af0c9e09ffb7ba0"
+   }
+  }
+ ],
+ "asset_root": "${SKYRIM_ASSET_ROOT}",
+ "dll_roots": [
+  "${VXRT_PRIVATE_ROOT}/ets2/inputs"
+ ],
+ "jobs": 10
+}

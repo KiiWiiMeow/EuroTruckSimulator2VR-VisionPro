@@ -1,0 +1,201 @@
+# ETS2VR (Euro Truck Simulator 2 on Apple Vision Pro) — Agent & Developer Guide
+
+This document records every modification, build step, deployment rule, and troubleshooting procedure established while porting *Euro Truck Simulator 2* (`eurotrucks2.exe`, v1.62.2.1 DX11/OpenVR) to Apple Vision Pro (`xros`, AOT + Metal + `xrizer`, no JIT) in `EuroTruck2AVP`.
+
+---
+
+## 1. Environment & Key Paths
+
+- **Repository root:** checkout directory (`$PWD`)
+- **Local env (`local/env.sh`, git-ignored):**
+  - `XROS_TEAM_ID="<YOUR_TEAM_ID>"`
+  - `XROS_BUNDLE_PREFIX="com.yourname.ets2vr"`
+  - Bundle ID: `${XROS_BUNDLE_PREFIX}.ETS2VR`
+  - Display Name: `"Euro Truck Simulator 2"`
+  - `VXRT_DEVICE_ID="<YOUR_VISION_PRO_UDID>"` (Apple Vision Pro M2, `RealityDevice14,1`)
+  - `ETS2_ASSET_ROOT="/path/to/Euro Truck Simulator 2"` (`SKYRIM_ASSET_ROOT="$ETS2_ASSET_ROOT"`)
+- **Device game root inside app container (`${XROS_BUNDLE_PREFIX}.ETS2VR`):**
+  - Game install (`~38 GB`): `Documents/root/ETS2/`
+  - Game Documents (logs, configs, profiles, navcache): `Documents/root/drive_c/users/vxrt/Documents/Euro Truck Simulator 2/`
+  - Runtime logs & pending shaders: `Documents/vxrt.log`, `Documents/host_log-*.jsonl`, `Documents/shadercache/pending/`
+- **Local staging & profiles:**
+  - AOT config: `tools/ets2_aot.json`
+  - Pinned AOT roots & splits (hex address profiles): `tools/ets2_profiles/` (`ets2_roots.txt`, `fmod_roots.txt`, `ets2_splits.txt`, `fmod_splits.txt`, `fmodstudio_splits.txt`, `tobii_splits.txt`)
+  - Extracted game binaries (private, git-ignored): `build/private/ets2/inputs/` (`eurotrucks2.exe` + companion DLLs)
+  - AOT xros output frameworks: `build/private/ets2/aot-xros/game_fw` (`22` `VXA_*.framework` bundles)
+  - Pre-compiled Metal shader cache: `build/private/ets2/shadercache/` (`1,164` `.metallib` files)
+  - Tuned configs & logs: `build/private/ets2/logs/`
+  - Local profile templates/backups stay outside git (under `build/private/`)
+
+> **CRITICAL CONTAINER RULE:**
+> **NEVER pass `--remove-existing-content true` to `xcrun devicectl device copy to`.** It wipes the entire `Documents/` / `Documents/root/` app container (including the 38 GB `Documents/root/ETS2` game install), not just the destination subdirectory. Always copy individual files or subdirectories without `--remove-existing-content true`.
+
+---
+
+## 2. Runtime & Port Changes Made (`VXRuntime/`)
+
+All runtime code changes are in `VXRuntime/src/` and `VXRuntime/xros/app/`:
+
+### A. Launch, Branding & Environment (`VXRuntime/xros/app/`)
+- `VXRuntime/xros/app/Sources/main.m`: Added `ets2` alongside `skyrimvr` in `-immersive` / `-xrizer` setup:
+  - Sets `VXRT_XRIZER_XROS_IMMERSIVE=1`, `VXRT_XRIZER_XROS_FIXTURE=1`, `VXRT_OPENVR_PERSIST=1`, `VXRT_AOT_STRICT=0` for `ets2`.
+  - `ets2_start()` sets `VXRT_STEAM_BRIDGE=0`, `VXRT_STEAM_STUB=1`, `VXRT_NO_WINE=1`, `VXRT_DEBUG_OUTPUT=1`, `VXRT_STATS=1` (keeping default `VXRT_RENDER_SCALE=0.75` from `xrizer_xros_fixture.m`), and launches `eurotrucks2.exe` with:
+    `-experimental_vr -openvr -rdevice dx11 -nodstorage -noworkshop`
+  - `-nodstorage` avoids `[dstorage] Batch error!` failures under the DirectStorage stub; `-noworkshop` skips ETS2's blocking Steam Workshop query dialog at startup.
+- `VXRuntime/xros/app/Sources/VXLoading.swift`: Displays `"Loading ETS2VR…"` on the head-locked loading screen.
+- `VXRuntime/xros/app/Icon/Assets.xcassets/AppIcon.solidimagestack`: 3D layered visionOS app icon built from the ETS2 icon.
+
+### B. OpenVR C-API `FnTable`, Reinit Persistence, and Seated Origin (`VXRuntime/src/xrizer_guest_bridge.c`, `VXRuntime/src/xrizer_openvr_exports.c`)
+- **OpenVR Persist (`xrizer_openvr_exports.c`):** When `VXRT_OPENVR_PERSIST=1`, `ShutdownInternal` keeps the native bridge alive (`persisted = 1`) so ETS2's shutdown + immediate `InitInternal2` sequence succeeds (`token 3 error 0`).
+- **`FnTable` Interfaces (`xrizer_guest_bridge.c`):**
+  - Added `compositor_fns[44]` (`FnTable:IVRCompositor_026` mapped to `FnTable:IVRCompositor_022`, including `ForceInterleavedReprojectionOn` slot 30, and `fntable_submit` masking off `0x38` hint flags — `TextureWithPose`, `TextureWithDepth`, `FrameDiscontinuities` — so `xrizer` Metal accepts `flags=0x20`).
+  - Added `rendermodels_fns[18]` (`FnTable:IVRRenderModels_006` mapped to `005`).
+  - Added `system_fns[47]` (`FnTable:IVRSystem_021`, including `GetRuntimeVersion` slot 46).
+- **Seated Tracking Space & `ResetSeatedZeroPose` (`xrizer_guest_bridge.c`):**
+  - `xrizer::openxr_data::reset_tracking_space` panics on visionOS, while `WaitGetPoses` returns floor-relative (`y ≈ +1.25 m`) stage coordinates.
+  - `fntable_reset_seated_zero_pose` sets `seated_reset_pending = 1` instead of calling into `xrizer`.
+  - `apply_seated_poses(origin, ...)` activates only when `origin == 0` (`TrackingUniverseSeated`, leaving Standing `origin == 1` games untouched): captures `(seated_p0, seated_cos, seated_sin)` on the first valid HMD pose or whenever `ResetSeatedZeroPose` is requested, and transforms HMD + device translation and yaw-rotation to `(0, 0, 0)` eye origin across `fntable_wait_poses`, `fntable_last_poses`, `fntable_one_pose`, and `fntable_get_device_to_absolute_tracking_pose`.
+
+### C. Metal Eye Presentation & Adaptive Horizon (`VXRuntime/src/xrizer_guest_d3d.m`, `VXRuntime/src/xrizer_xros_host.m`, `VXRuntime/src/native_vr_present.m`)
+- `xrizer_guest_d3d.m` `acquire()` accepts `MTLPixelFormatRGBA8Unorm_sRGB` (71), `MTLPixelFormatBGRA8Unorm`, and `MTLPixelFormatBGRA8Unorm_sRGB` alongside `RGBA8Unorm`.
+- `xrizer_xros_host.m` `publish_pair_async()` skips `MTLFXSpatialScaler` for `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` textures (`MTLFXSpatialScaler` rejects sRGB formats) and falls back to raw `t0`/`t1` on `upscale_encode()` failure instead of setting `copy_ok = 0`.
+- `native_vr_present.m` `vx_xros_fixture_present_begin()` updates `g_age_ema` for fresh, valid over-predicted poses (`-0.5 <= age < -0.1`) so `predict_horizon_ms` recovers cleanly from `140 ms` when transitioning into fast UI screens instead of deadlocking `imm_interval_stale`.
+
+### D. Direct3D 11.1 Support (`VXRuntime/src/d3d11.m`, `VXRuntime/src/d3d11_draw.m`)
+- Implemented `VSSetConstantBuffers1`, `PSSetConstantBuffers1`, `GSSetConstantBuffers1`, `CSSetConstantBuffers1` in `d3d11_draw.m`.
+- Changed `D3D_VTABLE_OVERRIDE(g_context_vtbl, ID3D11DeviceContext1, d3d_draw_context_methods)` in `d3d11.m` (previously used `ID3D11DeviceContext`, missing slots beyond 115).
+- Implemented `ctx_copy_subresource_region1`, `ctx_update_subresource1`, `device_create_deferred_context`, `ctx_finish_command_list`, and `ctx_execute_command_list` in `d3d11.m` (`CopySubresourceRegion1` is required for sky/water/world rendering in ETS2).
+
+### E. Steam API / Input / Inventory / Workshop Stubs & System Exports (`VXRuntime/src/loader.c`, `VXRuntime/src/system.c`)
+- `register_steam_api64_stub()` in `loader.c` (`VXRT_STEAM_STUB=1`) provides `steam_api64.dll` exports (`SteamAPI_InitSafe`, `SteamAPI_IsSteamRunning`, `SteamInternal_FindOrCreateUserInterface`, etc.).
+- `SteamInternal_FindOrCreateUserInterface` dispatches cleanly instead of returning `steam_dummy_iface()` everywhere:
+  - `SteamInput*` / `SteamController*`: `steam_zero_iface()` (`Init` slot 0 returns `1`, all others return `0`), preventing `@@steam_controller@@` stalls and the `0x700027b0c6` null-deref crash when XInput is active.
+  - `STEAMINVENTORY_INTERFACE*`: `steam_inventory_iface()` (`GetResultStatus -> 1 / k_EResultOK`, `GetResultItems -> *out_size = 0, true`, `GetAllItems -> *out_handle = 1, true`, `DestroyResult -> 0`), eliminating the startup `"Internal Steam error"` modal.
+  - `STEAMUGC_INTERFACE*`: `steam_ugc_iface()` (`CreateQuery*` slots 0..3 -> `UINT64_MAX / k_UGCQueryHandleInvalid`, `GetNumSubscribedItems` / `GetSubscribedItems` / `SendQueryUGCRequest` -> `0`).
+- Added xros `user32.dll` clipboard stubs (`RegisterClipboardFormatA/W`, etc.) in `loader.c`.
+- Added `RtlInitAnsiString` and `RtlAnsiStringToUnicodeString` to `ntdll` exports in `system.c`.
+
+### F. PSVR2 Sense -> XInput Bridge (`VXRuntime/src/xrizer_xros_controllers.h/.c`, `VXRuntime/src/input.m`)
+- Added `vx_xros_controllers_read()` in `xrizer_xros_controllers.c` (reads connected hand trigger, sticks, buttons from OpenXR controller snapshot).
+- Bridged `vx_xros_controllers_read()` into `XInputGetState` / `XInputSetState` / `XInputGetCapabilities` for user `0` in `input.m`, with `xr_seen` latched so `ui_joy` stays attached if controllers temporarily sleep. ETS2 binds this as `xinput_gamepad_1`.
+
+---
+
+## 3. AOT Module Pipeline & Split Profiles (`tools/ets2_aot.json`, `tools/skyrim_aot_pipeline.py`)
+
+- **Pipeline fix (`tools/skyrim_aot_pipeline.py`):** Fixed `prepare()` so `"splits"` profiles configured on `"dlls"` entries are honored (`splits=optional_pin(item.get('splits'))`) instead of hardcoded to `None`.
+- **Roots (`tools/ets2_profiles/ets2_roots.txt`):** Includes `0x14053fe6a` (an MSVC double-indexed switch-table target hit when entering the truck/first job).
+- **Split profiles (`tools/ets2_profiles/`):** Without splits, `vxrt-aot` emits `LDAPR`/`STLR`, which trap with hardware `SIGBUS` (`xa_fix_split` / `_sigtramp`) whenever an unaligned load/store crosses a 16-byte boundary. That caused `10s–1min` menu black screens (`GDeflate` `0x19b8a0`) and `182M+` traps / CPU saturation during driving. The pinned split profiles eliminate them (`0` traps observed across `109M` entries at `90 FPS`):
+  - `ets2_splits.txt` (`3,066` addrs): `GDeflate`/zlib decompression (`0x140197db0..0x14019c875`), `CityHash64` (`0x14015fc20..0x14016016a`), packed struct/vertex loops (`0x141428510..0x141428a18`, `0x14146c800..0x14146c9fb`, `0x141667de0..0x141668546`), CRT `mem*`/`str*` (`0x141d58580..0x141d59500`), plus live `aot.splits` captures.
+  - `fmod_splits.txt` (`564` addrs), `fmodstudio_splits.txt` (`317` addrs), `tobii_splits.txt` (`428` addrs).
+- Note: `skyrim_aot_pipeline.py` requires `--out` to be a new directory. Rebuild `game_fw` via:
+  ```bash
+  set -a && source local/env.sh && set +a
+  rm -rf build/private/ets2/aot-xros-next
+  python3 tools/skyrim_aot_pipeline.py \
+    --config tools/ets2_aot.json \
+    --out build/private/ets2/aot-xros-next \
+    --target xros --build
+  mv build/private/ets2/aot-xros build/private/ets2/aot-xros-prev
+  mv build/private/ets2/aot-xros-next build/private/ets2/aot-xros
+  rm -rf build/private/ets2/aot-xros-prev
+  ln -sfn "$PWD/build/private/ets2/aot-xros/game_fw" VXRuntime/build/xros-xrizer-fixture/game_fw
+  ```
+
+---
+
+## 4. Metal Shader Cache Workflow
+
+If ETS2 hits new shaders at runtime (`shader cache: MISS ...`), they are queued into `Documents/shadercache/pending/` inside the Vision Pro app container. Pull and pre-compile them on Mac before rebuilding the app:
+
+```bash
+set -a && source local/env.sh && set +a
+xcrun devicectl device copy from \
+  --device "$VXRT_DEVICE_ID" \
+  --domain-type appDataContainer \
+  --domain-identifier "${XROS_BUNDLE_PREFIX}.ETS2VR" \
+  --source Documents/shadercache/pending \
+  --destination build/private/ets2/shadercache/
+mv build/private/ets2/shadercache/*.metal build/private/ets2/shadercache/*.flags build/private/ets2/shadercache/pending/ 2>/dev/null || true
+sh tools/shadercache_fill.sh build/private/ets2/shadercache xros
+```
+
+Note that `devicectl device copy from --source Documents/shadercache/pending --destination build/private/ets2/shadercache/` places the `.metal` / `.flags` files directly inside `build/private/ets2/shadercache/`, so the `mv` into `pending/` is required before running `shadercache_fill.sh`.
+
+---
+
+## 5. Build, Install, and Launch (`xros`)
+
+```bash
+set -a && source local/env.sh && set +a
+
+make -C VXRuntime xros-app \
+  XROS_XRIZER_GAME=1 \
+  XROS_START_WINDOW=0 \
+  XROS_SDK=xros \
+  XROS_ALLOW_PROVISIONING=1 \
+  XROS_GAME_FW="$PWD/build/private/ets2/aot-xros/game_fw" \
+  XROS_SHADER_SET="$PWD/build/private/ets2/shadercache" \
+  XROS_FIXTURE_BUNDLE_ID="${XROS_BUNDLE_PREFIX}.ETS2VR" \
+  XROS_DISPLAY_NAME="Euro Truck Simulator 2" \
+  XROS_DEFAULT_LAUNCH="-game ets2 -xrizer -immersive"
+
+xcrun devicectl device install app \
+  --device "$VXRT_DEVICE_ID" \
+  VXRuntime/build/xros-xrizer-fixture/derived/Build/Products/Debug-xros/VXRuntimeHost.app
+
+xcrun devicectl device process launch \
+  --device "$VXRT_DEVICE_ID" \
+  --terminate-existing "${XROS_BUNDLE_PREFIX}.ETS2VR"
+```
+
+*(If the Vision Pro is asleep/locked, `devicectl device process launch` waits until the headset wakes up; wake the headset first or launch from the visionOS Home View.)*
+
+---
+
+## 6. ETS2 Profiles, Navigation Cache (`.navcache`), and VR Settings
+
+### Profiles & `.navcache`
+- Computing `Road network navigation caching` for the full Europe + DLCs map (`111` `.scs` packs) from scratch under AOT emulation takes >10 minutes / can stall.
+- **Fast workflow:** Load the profile once on Mac via **CrossOver** on this exact `1.62` game build (`~49s` nav cache build), exit ETS2 so it writes:
+  - `~/Documents/Euro Truck Simulator 2/profiles/<HEX_NAME>/`
+  - `~/Documents/Euro Truck Simulator 2/cache/<HEX_NAME>.navcache` (`~34.3 MB`)
+  Then copy both to `Documents/root/drive_c/users/vxrt/Documents/Euro Truck Simulator 2/` on the Vision Pro (if Steam Cloud was enabled, disable Steam Cloud first so the profile lives in `profiles/` instead of `steam_profiles/` + Steam `userdata/227300/`).
+- Hand-authored local `profile.sii` schema notes (learned from debugging `Invalid profile` + crash at first job):
+  - Must use `profile_name: "<decoded_folder_name>"` (NOT `name`).
+  - Must NOT include obsolete `cached_best_skill`.
+  - `brand:` must match a valid `/def/vehicle/truck_desktop/<brand>.sii` (e.g. `scania_r`, NOT `scania`, otherwise `First job selected` hits a null pointer deref in `eurotrucks2.exe+0x8736e3`).
+
+### VR UI, Mirror & Graphics Config (`config.cfg`)
+With AOT split traps eliminated and cab mirror camera passes disabled, **ETS2 plays smoothly on Ultra settings at 100% in-game resolution scale** (`r_scale_x`/`r_scale_y` at 100%, with `VXRT_RENDER_SCALE=0.75` MetalFX spatial upscaling):
+- **Menu / Pause UI centering & sharpness:**
+  - `uset r_manual_stereo_ui_y "0.0"` (default `-0.5`)
+  - `uset r_manual_stereo_ui_pitch "0.0"` (default `-30.0`)
+  - `uset r_manual_stereo_ui_dist "1.5"` (default `1`)
+  - `uset r_manual_stereo_ui_fov "55"` (default `65`)
+  - `uset r_manual_stereo_ui_buffer_scale "2.0"` (keeps UI text/icons crisp vs `1.0`)
+  - Profile `config.cfg`: `uset g_hmd_no_3d_background "1"` (ensure plain `"1"`, not escaped `\"1\"` / `""1""`)
+- **Side windows / truck mirrors (disabled for smooth Ultra performance):**
+  - `uset r_mirror_group "0"` — **recommended**: disables all cab mirror render passes (`0x140543901` / `0x140543ce1` in `eurotrucks2.exe`) so all side/close/front mirrors show placeholder textures. Disabling mirror passes keeps frame times well within budget so Ultra + 100% resolution plays smoothly with zero compositor lag/black bars (worth the tradeoff; use `"1"` for main left/right side mirrors only, or `"3"` for all cab mirrors at a steep GPU cost).
+  - `uset r_manual_stereo_mirror_mode "0"` (`"1"` enables per-eye stereo mirror rendering at additional GPU cost)
+- **Render scale:** `xrizer_xros_fixture.m` defaults `VXRT_RENDER_SCALE=0.75` (can be overridden via launch env).
+
+---
+
+## 7. Quick Log Inspection Commands
+
+```bash
+set -a && source local/env.sh && set +a
+
+# Pull game.log.txt
+xcrun devicectl device copy from --device "$VXRT_DEVICE_ID" \
+  --domain-type appDataContainer --domain-identifier "${XROS_BUNDLE_PREFIX}.ETS2VR" \
+  --source "Documents/root/drive_c/users/vxrt/Documents/Euro Truck Simulator 2/game.log.txt" \
+  --destination build/private/ets2/logs/game.log.txt
+
+# Pull vxrt.log
+xcrun devicectl device copy from --device "$VXRT_DEVICE_ID" \
+  --domain-type appDataContainer --domain-identifier "${XROS_BUNDLE_PREFIX}.ETS2VR" \
+  --source "Documents/vxrt.log" \
+  --destination build/private/ets2/logs/vxrt.log
+```
